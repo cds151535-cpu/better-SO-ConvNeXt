@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Checkpoints, runs & large binaries
+*.pth
+*.pt
+*.ckpt
+*.pdf
+runs/
+checkpoints*/
+weights/
+3MOS_Data/
+
+# IDE & logs
+.vscode/
+.claude/
+*.log

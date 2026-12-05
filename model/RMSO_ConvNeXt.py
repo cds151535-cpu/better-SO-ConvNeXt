@@ -1,0 +1,421 @@
+# =============================================================================
+# RMSO-ConvNeXt 网络结构
+#
+# 整体数据流：
+#   光学图 (1,256,256) ─┐
+#                       ├─> SOConvNeXt(ResNet_Opt) ─┐
+#   SAR 图 (1,128,128) ─┤                          ├─> L2 归一化 ─> 特征
+#   RM 图  (1,128,128) ─┴─> SOConvNeXt(ResNet_Sar) ─┘
+#
+# 说明：
+#   - 光学与 SAR 是两个「结构相同、参数独立」的分支（不是权重共享的孪生网络）
+#   - 干净 SAR 与加噪 SAR(RM) 共用同一个 ResNet_Sar 分支
+#   - 特征提取后由外部 fft_match_batch 计算 SSD 相关图，不在网络内部完成匹配
+#
+# 常用可调参数（改这些会影响精度/速度）：
+#   SOConvNeXt.depths      每个 stage 的 Block 数，默认 [1,1,1,1]（越深越强、越慢）
+#   SOConvNeXt.dims        各 stage 通道数，默认 [32,32,64,32]
+#   SOConvNeXt.num_features 输出特征通道数，默认 8（与 SSD 计算强相关）
+#   ASPP.atrous_rates      空洞率，默认 [1,2,3]（控制多尺度感受野）
+#   Block 内 dwconv kernel=7 / groups=32、pwconv 扩张倍数 4（ConvNeXt 标准设置）
+# =============================================================================
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from timm.models.layers import DropPath
+
+
+class LayerNorm(nn.Module):
+    r"""支持两种数据排布的 LayerNorm。
+
+    - channels_last  : 输入形状 (B, H, W, C)，直接调用 F.layer_norm
+    - channels_first : 输入形状 (B, C, H, W)，手动沿通道维归一化
+      （本模型各 Block 中使用的是 channels_first）
+
+    参数：
+      normalized_shape  被归一化的通道数 C
+      eps               防除零（默认 1e-6）
+      data_format       "channels_last" 或 "channels_first"
+    """
+    def __init__(self, normalized_shape, eps=1e-6, data_format="channels_last"):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(normalized_shape), requires_grad=True)
+        self.bias = nn.Parameter(torch.zeros(normalized_shape), requires_grad=True)
+        self.eps = eps
+        self.data_format = data_format
+        if self.data_format not in ["channels_last", "channels_first"]:
+            raise ValueError(f"not support data format '{self.data_format}'")
+        self.normalized_shape = (normalized_shape,)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.data_format == "channels_last":
+            # 标准 LayerNorm（在最后一维=通道上归一化）
+            return F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
+        elif self.data_format == "channels_first":
+            # 手动实现通道维 LayerNorm：x 形状 [B, C, H, W]，沿 dim=1(C) 归一化
+            mean = x.mean(1, keepdim=True)
+            var = (x - mean).pow(2).mean(1, keepdim=True)
+            x = (x - mean) / torch.sqrt(var + self.eps)
+            # 可学习的逐通道缩放/平移
+            x = self.weight[:, None, None] * x + self.bias[:, None, None]
+            return x
+
+
+class GlobalResponseNorm(nn.Module):
+    """全局响应归一化 (GRN，ConvNeXt V2 提出)。
+
+    作用：在通道维度上做竞争，增强特征多样性、抑制通道冗余。
+    与 LayerNorm 的区别：GRN 不做均值方差归一化，只按通道的全局范数重新缩放。
+    """
+
+    def __init__(self, dim, eps=1e-6, channels_last=True):
+        super().__init__()
+        self.eps = eps
+        if channels_last:
+            self.spatial_dim = (1, 2)
+            self.channel_dim = -1
+            self.wb_shape = (1, 1, 1, -1)
+        else:
+            self.spatial_dim = (2, 3)
+            self.channel_dim = 1
+            self.wb_shape = (1, -1, 1, 1)
+
+        self.weight = nn.Parameter(torch.zeros(dim))
+        self.bias = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, x):
+        # 1) 每个通道在空间维上的 L2 范数
+        x_g = x.norm(p=2, dim=self.spatial_dim, keepdim=True)
+        # 2) 按通道均值归一化（通道间竞争）
+        x_n = x_g / (x_g.mean(dim=self.channel_dim, keepdim=True) + self.eps)
+        # 3) 残差式缩放：可学习的 weight/bias 控制增强幅度
+        out = x + torch.addcmul(self.bias.view(self.wb_shape), self.weight.view(self.wb_shape), x * x_n)
+        return out
+
+
+class Block(nn.Module):
+    """ConvNeXt 风格残差块。
+
+    内部结构（linear=False，默认卷积版）：
+        x ─> 7×7 深度可分离卷积(dwconv, groups=32) ─> LayerNorm
+          ─> 1×1 卷积升维(×4) ─> GELU ─> GRN ─> 1×1 卷积降回
+          ─> + shortcut（通道数不同时用 1×1 卷积对齐）─> + DropPath ─> 输出
+
+    可调参数：
+      kernel_size=7   depthwise 卷积核（7 是 ConvNeXt 的标准感受野）
+      groups=32       分组数；需能整除 in_channels/out_channels 等
+      ×4              倒瓶颈扩张倍数（pwconv1 到 pwconv2 之间）
+      drop_path       随机深度概率（深层 stage 常用更大值，抗过拟合）
+      注意：groups=32 与 4 倍扩张是标准配置，改动需同步检查通道整除关系。
+    """
+    def __init__(self, in_channels, out_channels, drop_path=0., linear=False):
+        super().__init__()
+        self.linear = linear
+
+        # 7×7 深度可分离（分组）卷积，负责空间建模
+        self.dwconv = nn.Conv2d(in_channels, out_channels, kernel_size=7, groups=32, padding=3)
+        self.act = nn.GELU()
+        self.norm = LayerNorm(out_channels, eps=1e-6, data_format='channels_first')
+
+        if not self.linear:
+            # 卷积版倒瓶颈：1×1 升维到 4 倍，再 1×1 还原
+            self.pwconv1 = nn.Conv2d(out_channels, out_channels * 4, kernel_size=1)
+            self.pwconv2 = nn.Conv2d(4 * out_channels, out_channels, kernel_size=1)
+            self.grn = GlobalResponseNorm(4 * out_channels, channels_last=False)
+        else:
+            # 线性版（用于 channels_last 格式，本模型默认不走这条分支）
+            self.pwconv1 = nn.Linear(out_channels, 4 * out_channels)
+            self.pwconv2 = nn.Linear(4 * out_channels, out_channels)
+            self.grn = GlobalResponseNorm(4 * out_channels, channels_last=True)
+
+        self.drop_path = DropPath(drop_path)
+
+        # shortcut：通道数一致时直接恒等；不一致时用 1×1 卷积对齐通道
+        self.shortcut = nn.Sequential()
+        if in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_channels,
+                          out_channels,
+                          kernel_size=1,
+                          bias=False))
+
+    def forward(self, x):
+        # 残差分支（可能含 1×1 通道对齐）
+        input = self.shortcut(x)
+
+        # 空间建模 + 归一化
+        x = self.dwconv(x)
+        x = self.norm(x)
+
+        if not self.linear:
+            # 卷积版倒瓶颈：1×1 升维 -> GELU -> GRN -> 1×1 降维
+            x = self.pwconv1(x)
+            x = self.act(x)
+            x = self.grn(x)
+            x = self.pwconv2(x)
+        else:
+            # 线性版：先转 channels_last，再全部用 Linear 运算
+            x = x.permute(0, 2, 3, 1)
+            x = self.pwconv1(x)
+            x = self.act(x)
+            x = self.grn(x)
+            x = self.pwconv2(x)
+            x = x.permute(0, 3, 1, 2)
+
+        # 残差连接 + 随机深度（训练时随机丢弃整个分支，推理时恒等）
+        x = input + self.drop_path(x)
+        return x
+
+
+class SOConvNeXt(nn.Module):
+    """单分支 ConvNeXt 骨干（光学和 SAR 各用一个独立实例）。
+
+    结构：
+        conv1(7×7 Conv + BN)
+          └> stage1 ──┬─────────────────────┐
+                      └> stage2(x2 + x0 拼接) ──┬──────────────┐
+                                                 └> stage3(x3 + x1 拼接)
+                                                    └> ASPP ─> 输出特征
+
+    可调参数：
+      depths         各 stage 的 Block 数，默认 [1,1,1,1]（总数 = sum(depths)）
+      dims           各 stage 通道数，默认 [32,32,64,32]
+                     注意 stage3 的输入通道 = dims[2] + dims[0]（因为拼接了 x0）
+      num_features   最终输出通道数，默认 8
+      in_chans       输入通道，默认 1（灰度图）
+      drop_path_rate 随机深度概率（全部 Block 共享的线性递增率，默认 0 = 关闭）
+    """
+
+    def __init__(self,
+                 depths=[1, 1, 1, 1],
+                 dims=[32, 32, 64, 32],
+                 num_features=8,
+                 in_chans=1,
+                 drop_path_rate=0.):
+        super().__init__()
+        self.depths = depths
+
+        self.stages = nn.ModuleList()  # 预留容器（当前实现用下面的 stage1~3）
+        # DropPath 概率在各 Block 间线性递增（浅层小、深层大）
+        dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
+        cur = 0
+        # 注意：dims 只用到 dims[0] 和 dims[1]；stage2 输出通道是 dims[2]（64），
+        #       stage3 输入 = dims[2] + dims[0]（64+32=96，来自与 x0 的拼接）。
+        # 修改 dims 时必须同步检查各 stage 的输入/输出通道是否匹配。
+
+        self.stage1 = nn.Sequential(
+            *[Block(in_channels=dims[0], out_channels=dims[0 + 1], drop_path=dp_rates[cur + j]) for j in
+              range(depths[0])])
+        cur += depths[0]
+
+        self.stage2 = nn.Sequential(
+            *[Block(in_channels=dims[1], out_channels=dims[1 + 1], drop_path=dp_rates[cur + j]) for j in
+              range(depths[1])])
+        cur += depths[1]
+
+        self.stage3 = nn.Sequential(
+            *[Block(in_channels=dims[2] + dims[0], out_channels=dims[2 + 1], drop_path=dp_rates[cur + j]) for j in
+              range(depths[2])])
+        cur += depths[2]
+
+        # 输入投影：7×7 卷积 + BN（stride=1，保持 256/128 分辨率）
+        self.conv1 = nn.Sequential(
+            nn.Conv2d(in_chans, dims[0], kernel_size=7, padding=3, stride=1, bias=False),
+            nn.BatchNorm2d(32),
+        )
+
+        # 注意：self.conv2 定义了但 forward 从未调用（死代码）。
+        # 实际输出走 self.aspp 分支。保留是为了与原实现/权重结构一致；
+        # 删除它不会改变推理结果，但会影响 state_dict 的键（加载旧权重时会报缺失键）。
+        self.conv2 = nn.Sequential(
+            nn.Dropout(0.1),
+            nn.Conv2d(in_channels=dims[-1] + dims[1], out_channels=num_features, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(num_features),
+        )
+
+        # ASPP：多尺度空洞卷积（1×1 + 空洞率 1/2/3 三个分支），输出 num_features 通道
+        # atrous_rates 可调：增大可扩大感受野，但更耗显存
+        self.aspp = ASPP(64, atrous_rates=[1, 2, 3], out_channels=num_features)
+
+    def forward(self, x):
+        # x0: 输入投影后的特征 (B, 32, H, W)
+        x0 = self.conv1(x)
+
+        # stage1 -> x1
+        x1 = self.stage1(x0)
+        # 密集连接 1：stage2 输出与 x0 拼接（通道数 = dims[2] + dims[0]）
+        x2 = torch.cat([self.stage2(x1), x0], 1)
+
+        # 密集连接 2：stage3 输出与 x1 拼接
+        x3 = torch.cat([self.stage3(x2), x1], 1)
+
+        # 多尺度融合，输出 num_features 通道的特征图
+        output = self.aspp(x3)
+
+        return output
+
+
+class L2NormDense(nn.Module):
+    """沿通道维做逐像素 L2 归一化。
+
+    作用：让每个空间位置的描述子成为单位向量，使两分支特征尺度一致，
+          便于后续 SSD/余弦相似度计算（与 fft_match_batch 的推导假设一致）。
+    注意：归一化按「通道维」进行，所以特征通道数 num_features 会决定描述子维度。
+    """
+
+    def __init__(self):
+        super(L2NormDense, self).__init__()
+        self.eps = 1e-10   # 防止除零
+
+    def forward(self, x):
+        # 每个像素位置 (H,W) 上对通道求和求范数，得到 (B,1,H,W)
+        norm = torch.sqrt(torch.sum(x * x, dim=1) + self.eps)
+        x = x / norm.unsqueeze(1).expand_as(x)
+
+        return x
+
+
+class RMSO_ConvNeXt(nn.Module):
+    """RMSO-ConvNeXt 顶层模型：双分支特征提取 + L2 归一化。
+
+    分支说明：
+      ResNet_Opt : 光学参考图分支
+      ResNet_Sar : SAR 模板分支（干净 SAR 与加噪 SAR/RM 共用这一分支）
+
+    可调参数：
+      num_features：输出特征通道数（默认 8）。会同时作用于两个分支和 L2 归一化，
+                    也是 SSD 计算的描述子维度；改小省显存，改大表达更强。
+
+    forward 输入约定：
+      input_opt      (B, 1, 256, 256)  光学参考图
+      input_sar      (B, 1, 128, 128)  干净 SAR 模板
+      input_sar_mask (B, 1, 128, 128)  可选：加噪 SAR（RM）
+
+    注意：第三个输入参数名虽然叫 sar_mask，在本项目训练/测试中实际传入的是
+          「加噪后的 SAR(RM)」，不是掩膜。名字沿用自原实现。
+    """
+
+    def __init__(self, num_features=8):
+        super(RMSO_ConvNeXt, self).__init__()
+        # 两个结构相同、参数独立的分支（非权重共享）
+        self.ResNet_Opt = SOConvNeXt(num_features=num_features)
+        self.ResNet_Sar = SOConvNeXt(num_features=num_features)
+
+    def input_norm(self, x):
+        """逐样本输入标准化：(x - mean) / std。
+
+        - 按每个样本的全部像素统计均值/标准差（不是按通道）
+        - 对 mean/std 做 detach：它们是统计量，不作为可学习梯度路径
+        - 作用：消除光学/SAR 两模态整体亮度与对比度差异
+        """
+        flat = x.contiguous().view(x.size(0), -1)
+        mp = torch.mean(flat, dim=1)          # 每样本均值
+        sp = torch.std(flat, dim=1) + 1e-7    # 每样本标准差（加 eps 防除零）
+        return (
+                x -
+                mp.detach().unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).expand_as(x)
+        ) / sp.detach().unsqueeze(-1).unsqueeze(-1).unsqueeze(1).expand_as(x)
+
+    def forward(self, input_opt, input_sar, input_sar_mask=None):
+        # 1) 两模态分别做输入标准化
+        input_opt = self.input_norm(input_opt)
+        input_sar = self.input_norm(input_sar)
+
+        # 2) 双分支特征提取
+        features_opt = self.ResNet_Opt(input_opt)
+        features_sar = self.ResNet_Sar(input_sar)
+
+        if input_sar_mask is None:
+            # 两输入：返回光学特征 + 干净 SAR 特征
+            return L2NormDense()(features_opt), L2NormDense()(features_sar)
+        else:
+            # 三输入：额外处理 RM（加噪 SAR），复用同一个 SAR 分支
+            input_sar_mask = self.input_norm(input_sar_mask)
+            features_sar_mask = self.ResNet_Sar(input_sar_mask)
+            return (L2NormDense()(features_opt),
+                    L2NormDense()(features_sar),
+                    L2NormDense()(features_sar_mask))
+
+
+class ASPPConv(nn.Sequential):
+    """ASPP 的一个空洞卷积分支：深度可分离空洞卷积 + 1×1 投影 + BN + GELU。
+
+    参数：
+      dilation：空洞率，越大感受野越大（不同分支用不同 rate 覆盖多尺度）
+    注意：groups=in_channels 表示深度可分离，显存开销小。
+    """
+    def __init__(self, in_channels, out_channels, dilation):
+        modules = [
+            # 深度可分离空洞卷积（padding=dilation 保持分辨率）
+            nn.Conv2d(in_channels, in_channels, 3, padding=dilation,
+                      dilation=dilation, groups=in_channels, bias=False),
+            # 1×1 卷积做通道投影
+            nn.Conv2d(in_channels, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.GELU()
+        ]
+        super(ASPPConv, self).__init__(*modules)
+
+
+class ASPPPooling(nn.Sequential):
+    """ASPP 的全局池化分支（自适应均值池化 -> 1×1 -> BN -> GELU，再上采样回原尺寸）。
+
+    注意：当前 ASPP.forward 未调用此分支（仅定义）。如需引入全局上下文可启用。
+    """
+    def __init__(self, in_channels, out_channels):
+        super(ASPPPooling, self).__init__(
+            nn.AdaptiveAvgPool2d(1),  # 池化到 1×1，获取全局信息
+            nn.Conv2d(in_channels, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.GELU())
+
+    def forward(self, x):
+        size = x.shape[-2:]
+        for mod in self:
+            x = mod(x)
+        # 双线性插值恢复到原分辨率
+        return F.interpolate(x, size=size, mode='bilinear', align_corners=False)
+
+
+class ASPP(nn.Module):
+    """空洞空间金字塔池化：多尺度特征融合。
+
+    组成：
+      1 个 1×1 卷积分支 + 每个空洞率一个 ASPPConv 分支
+      最后 concat 所有分支，再用 1×1 投影回 out_channels
+
+    可调参数：
+      atrous_rates : 空洞率列表，默认 [1,2,3]；增加/增大可扩大感受野
+      out_channels : 输出通道数，默认 8（与 num_features 对应）
+    注意：修改 atrous_rates 的数量会改变投影层输入通道，需重新初始化训练。
+    """
+    def __init__(self, in_channels, atrous_rates, out_channels=8):
+        super(ASPP, self).__init__()
+        modules = []
+
+        # 分支 1：1×1 卷积（不改变感受野，提供点式特征）
+        modules.append(nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.GELU()))
+
+        # 分支 2..N：不同空洞率的深度可分离卷积
+        rates = tuple(atrous_rates)
+        for rate in rates:
+            modules.append(ASPPConv(in_channels, out_channels, rate))
+
+        self.convs = nn.ModuleList(modules)
+
+        # 融合投影：concat 后 1×1 卷积降回 out_channels
+        self.project = nn.Sequential(
+            nn.Conv2d(len(self.convs) * out_channels, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+        )
+
+    def forward(self, x):
+        res = []
+        for conv in self.convs:
+            res.append(conv(x))
+        res = torch.cat(res, dim=1)   # 通道维拼接
+        return self.project(res)      # 1×1 融合

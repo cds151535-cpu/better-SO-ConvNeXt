@@ -1,0 +1,15 @@
+# RMSO-ConvNeXt runtime dependencies
+# Python 3.9 recommended (3.9 - 3.11 supported)
+#   conda create -n rmsoconvnext python=3.9 -y
+#
+# NOTE: On Windows the PyPI torch wheel is CPU-only.
+# For an NVIDIA GPU, install the CUDA build from the official PyTorch index:
+#   pip install torch==2.5.1+cu124 torchvision==0.20.1+cu124 --index-url https://download.pytorch.org/whl/cu124
+#
+torch==2.5.1
+torchvision==0.20.1
+timm==1.0.30
+numpy==1.26.4
+pillow==11.1.0
+matplotlib==3.9.4
+psutil==7.0.0
