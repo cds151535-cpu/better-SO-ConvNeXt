@@ -55,13 +55,10 @@ class LayerNorm(nn.Module):
             # 标准 LayerNorm（在最后一维=通道上归一化）
             return F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
         elif self.data_format == "channels_first":
-            # 手动实现通道维 LayerNorm：x 形状 [B, C, H, W]，沿 dim=1(C) 归一化
-            mean = x.mean(1, keepdim=True)
-            var = (x - mean).pow(2).mean(1, keepdim=True)
-            x = (x - mean) / torch.sqrt(var + self.eps)
-            # 可学习的逐通道缩放/平移
-            x = self.weight[:, None, None] * x + self.bias[:, None, None]
-            return x
+            # 转为 channels_last 调用 PyTorch 融合 F.layer_norm，数学与逐通道均值方差完全等价
+            x = x.permute(0, 2, 3, 1)
+            x = F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
+            return x.permute(0, 3, 1, 2)
 
 
 class GlobalResponseNorm(nn.Module):
@@ -96,6 +93,112 @@ class GlobalResponseNorm(nn.Module):
         return out
 
 
+# =============================================================================
+# WTConv：小波卷积（Finder et al., "Wavelet Convolutions for Large Receptive
+# Fields", ECCV 2024，官方实现 BGU-CS-VIL/WTConv 的精简移植）
+#
+# 思路：用 Haar 小波把特征逐级分解为 LL/LH/HL/HH 四个子带（每级分辨率减半），
+#      在每一级子带上做小核 depthwise 卷积，再逐级逆小波重建并与原分辨率的
+#      base 卷积相加。每多一级，感受野翻倍，而参数只线性增加。
+#      - 低频 LL 子带递归分解 → 天然强化低频/形状结构（对弱纹理场景友好）
+#      - base_conv 保留全分辨率细节 → 保住像素级定位精度
+#      - 小波子带输出乘以可学习缩放（初始化 0.1）→ 训练初期近似原 depthwise，稳定
+# Haar 滤波器为固定常数（register_buffer，不参与训练、不被 Kaiming 覆盖）。
+# =============================================================================
+
+def _haar_filters(channels):
+    """构造 Haar(db1) 分解/重建滤波器，形状 (4*C, 1, 2, 2)。Haar 正交，分解与重建相同。"""
+    s = 1.0 / math.sqrt(2.0)
+    lo = torch.tensor([s, s])
+    hi = torch.tensor([s, -s])
+    filt = torch.stack([
+        lo[None, :] * lo[:, None],   # LL
+        lo[None, :] * hi[:, None],   # 水平高频
+        hi[None, :] * lo[:, None],   # 垂直高频
+        hi[None, :] * hi[:, None],   # 对角高频
+    ], dim=0)                        # (4, 2, 2)
+    return filt[:, None].repeat(channels, 1, 1, 1)  # (4C, 1, 2, 2)
+
+
+class _ScaleModule(nn.Module):
+    """逐通道可学习缩放。"""
+    def __init__(self, dims, init_scale=1.0):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(*dims) * init_scale)
+
+    def forward(self, x):
+        return self.weight * x
+
+
+class WTConv2d(nn.Module):
+    """小波卷积（depthwise，输入输出通道相同）。
+
+    参数：
+      channels     通道数（depthwise，in = out）
+      kernel_size  base 卷积与各级小波子带卷积的核大小（论文默认 5）
+      wt_levels    小波分解级数；感受野约 kernel_size × 2^wt_levels
+                   （需满足 H、W 可被 2^wt_levels 整除，否则自动补零后裁回）
+    """
+    def __init__(self, channels, kernel_size=5, wt_levels=3, bias=True):
+        super().__init__()
+        self.channels = channels
+        self.wt_levels = wt_levels
+        self.register_buffer('wt_filter', _haar_filters(channels), persistent=False)
+
+        # 全分辨率 base 分支（保细节、保定位）
+        self.base_conv = nn.Conv2d(channels, channels, kernel_size, padding=kernel_size // 2,
+                                   groups=channels, bias=bias)
+        self.base_scale = _ScaleModule([1, channels, 1, 1], init_scale=1.0)
+
+        # 每一级小波子带上的 depthwise 卷积（4 个子带一起处理）
+        self.wavelet_convs = nn.ModuleList([
+            nn.Conv2d(channels * 4, channels * 4, kernel_size, padding=kernel_size // 2,
+                      groups=channels * 4, bias=False)
+            for _ in range(wt_levels)
+        ])
+        self.wavelet_scale = nn.ModuleList([
+            _ScaleModule([1, channels * 4, 1, 1], init_scale=0.1)
+            for _ in range(wt_levels)
+        ])
+
+    def _wt(self, x):
+        b, c, h, w = x.shape
+        y = F.conv2d(x, self.wt_filter.to(x.dtype), stride=2, groups=c)
+        return y.reshape(b, c, 4, h // 2, w // 2)
+
+    def _iwt(self, x):
+        b, c, _, h2, w2 = x.shape
+        y = x.reshape(b, c * 4, h2, w2)
+        return F.conv_transpose2d(y, self.wt_filter.to(x.dtype), stride=2, groups=c)
+
+    def forward(self, x):
+        ll_levels, h_levels, shapes = [], [], []
+        curr_ll = x
+        for i in range(self.wt_levels):
+            shape = curr_ll.shape
+            shapes.append(shape)
+            if shape[2] % 2 or shape[3] % 2:
+                curr_ll = F.pad(curr_ll, (0, shape[3] % 2, 0, shape[2] % 2))
+            coeffs = self._wt(curr_ll)                     # (B, C, 4, H/2, W/2)
+            curr_ll = coeffs[:, :, 0]                      # 下一级继续分解 LL
+            b, c, _, h2, w2 = coeffs.shape
+            tag = coeffs.reshape(b, c * 4, h2, w2)
+            tag = self.wavelet_scale[i](self.wavelet_convs[i](tag))
+            tag = tag.reshape(b, c, 4, h2, w2)
+            ll_levels.append(tag[:, :, 0])
+            h_levels.append(tag[:, :, 1:4])
+
+        next_ll = 0
+        for i in range(self.wt_levels - 1, -1, -1):
+            curr_ll = ll_levels.pop() + next_ll
+            curr_h = h_levels.pop()
+            shape = shapes.pop()
+            next_ll = self._iwt(torch.cat([curr_ll.unsqueeze(2), curr_h], dim=2))
+            next_ll = next_ll[:, :, :shape[2], :shape[3]]
+
+        return self.base_scale(self.base_conv(x)) + next_ll
+
+
 class Block(nn.Module):
     """ConvNeXt 风格残差块。
 
@@ -111,14 +214,19 @@ class Block(nn.Module):
       drop_path       随机深度概率（深层 stage 常用更大值，抗过拟合）
       注意：groups=32 与 4 倍扩张是标准配置，改动需同步检查通道整除关系。
     """
-    def __init__(self, in_channels, out_channels, drop_path=0., linear=False):
+    def __init__(self, in_channels, out_channels, drop_path=0., linear=False,
+                 wt_levels=0, wt_kernel_size=5):
         super().__init__()
         self.linear = linear
 
-        # 7×7 深度可分离（分组）卷积，负责空间建模
-        # 动态计算分组数：通道相同时为标准 depthwise，通道变化时取最大公约数
-        dw_groups = math.gcd(in_channels, out_channels)
-        self.dwconv = nn.Conv2d(in_channels, out_channels, kernel_size=7, groups=dw_groups, padding=3)
+        # 空间建模：
+        #   - 通道不变且 wt_levels>0 → WTConv 小波卷积（大感受野 + 低频结构）
+        #   - 通道变化的过渡块 → 保留 7×7 分组卷积（负责通道变换）
+        if wt_levels > 0 and in_channels == out_channels:
+            self.dwconv = WTConv2d(in_channels, kernel_size=wt_kernel_size, wt_levels=wt_levels)
+        else:
+            dw_groups = math.gcd(in_channels, out_channels)
+            self.dwconv = nn.Conv2d(in_channels, out_channels, kernel_size=7, groups=dw_groups, padding=3)
         self.act = nn.GELU()
         self.norm = LayerNorm(out_channels, eps=1e-6, data_format='channels_first')
 
@@ -199,11 +307,16 @@ class SOConvNeXt(nn.Module):
                  drop_path_rate=0.1,
                  atrous_rates=(1, 2, 3),
                  aspp_mid_channels=16,
-                 use_checkpoint=True):
+                 use_checkpoint=True,
+                 wt_levels=(2, 3, 3),
+                 wt_kernel_size=5):
         super().__init__()
         self.depths = list(depths)
         self.dims = list(dims)
         self.use_checkpoint = use_checkpoint
+        # 各 stage 的小波分解级数（0 = 该 stage 不用 WTConv）
+        #   stage1 浅层保细节用 2 级；stage2/3 深层扩大上下文用 3 级
+        self.wt_levels = list(wt_levels)
 
         self.stages = nn.ModuleList()  # 预留容器（当前实现用下面的 stage1~3）
         # DropPath 概率在各 Block 间线性递增（浅层小、深层大）
@@ -211,21 +324,23 @@ class SOConvNeXt(nn.Module):
         dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, total_blocks)]
         cur = 0
 
-        def _make_stage(in_ch, out_ch, depth, start_idx):
+        def _make_stage(in_ch, out_ch, depth, start_idx, levels):
             blocks = []
             for j in range(depth):
                 c_in = in_ch if j == 0 else out_ch
-                blocks.append(Block(in_channels=c_in, out_channels=out_ch, drop_path=dp_rates[start_idx + j]))
+                blocks.append(Block(in_channels=c_in, out_channels=out_ch,
+                                    drop_path=dp_rates[start_idx + j],
+                                    wt_levels=levels, wt_kernel_size=wt_kernel_size))
             return nn.Sequential(*blocks)
 
-        self.stage1 = _make_stage(dims[0], dims[1], self.depths[0], cur)
+        self.stage1 = _make_stage(dims[0], dims[1], self.depths[0], cur, self.wt_levels[0])
         cur += self.depths[0]
 
-        self.stage2 = _make_stage(dims[1], dims[2], self.depths[1], cur)
+        self.stage2 = _make_stage(dims[1], dims[2], self.depths[1], cur, self.wt_levels[1])
         cur += self.depths[1]
 
         # stage3 输入 = dims[2] + dims[0]（来自与 x0 的密集拼接）
-        self.stage3 = _make_stage(dims[2] + dims[0], dims[3], self.depths[2], cur)
+        self.stage3 = _make_stage(dims[2] + dims[0], dims[3], self.depths[2], cur, self.wt_levels[2])
         cur += self.depths[2]
 
         # 输入投影：7×7 卷积 + BN（stride=1，保持 256/128 分辨率）
@@ -281,7 +396,8 @@ class L2NormDense(nn.Module):
         self.eps = 1e-10   # 防止除零
 
     def forward(self, x):
-        # 每个像素位置 (H,W) 上对通道求和求范数，得到 (B,1,H,W)
+        # 在 FP32 下做逐像素 L2 归一化，避免混合精度下开方/除零精度损失
+        x = x.float()
         norm = torch.sqrt(torch.sum(x * x, dim=1) + self.eps)
         x = x / norm.unsqueeze(1).expand_as(x)
 

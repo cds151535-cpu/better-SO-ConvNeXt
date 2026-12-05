@@ -94,13 +94,13 @@ ACC_THRESHOLDS = (1, 3, 6, 10)
 
 # 实验标识：写入每个 checkpoint，续训时用于区分 SO 与旧的 RMSO/噪声实验。
 # 旧 RMSO 断点没有 mode 字段，因此会被 load_checkpoint_for_so() 拒绝。
-SO_MODE = "SO_Large"
-SO_EXPERIMENT = "SO_Large_3MOS_GF3_256_128_clean_osmnet_loss_v1"
+SO_MODE = "SO_WT"
+SO_EXPERIMENT = "SO_WT_3MOS_GF3_256_128_clean_osmnet_loss_v1"
 
 
 def so_experiment_name(sat="GF3"):
     """按卫星返回实验标识（与原版 SO 隔离，避免误加载旧权重）。"""
-    return f"SO_Large_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
+    return f"SO_WT_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
 
 
 def split_files_for_sat(split_dir, sat="GF3", split="train"):
@@ -290,8 +290,10 @@ def model_forward(model, opt, sar):
         sar_feat    : 原始 SAR 特征 (B, 8, 128, 128)
         ssd_sar_opt : SAR↔Optical 的 SSD (B, 129, 129)，按 [y, x] 索引
     """
-    opt_feat, sar_feat = model(opt, sar)      # 网络的 2 输入路径，不加噪
-    ssd_sar_opt = fft_match_batch(opt_feat, sar_feat)
+    use_amp = opt.is_cuda and torch.cuda.is_bf16_supported()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+        opt_feat, sar_feat = model(opt, sar)      # 主干 BF16 加速，L2Norm 内部已回 FP32
+    ssd_sar_opt = fft_match_batch(opt_feat.float(), sar_feat.float())
     return opt_feat, sar_feat, ssd_sar_opt
 
 
