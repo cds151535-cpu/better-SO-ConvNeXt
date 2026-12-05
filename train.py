@@ -94,13 +94,13 @@ ACC_THRESHOLDS = (1, 3, 6, 10)
 
 # 实验标识：写入每个 checkpoint，续训时用于区分 SO 与旧的 RMSO/噪声实验。
 # 旧 RMSO 断点没有 mode 字段，因此会被 load_checkpoint_for_so() 拒绝。
-SO_MODE = "SO"
-SO_EXPERIMENT = "SO_3MOS_GF3_256_128_clean_osmnet_loss_v1"
+SO_MODE = "SO_Large"
+SO_EXPERIMENT = "SO_Large_3MOS_GF3_256_128_clean_osmnet_loss_v1"
 
 
 def so_experiment_name(sat="GF3"):
-    """按卫星返回实验标识（GF3 保持原字符串以兼容已有断点）。"""
-    return f"SO_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
+    """按卫星返回实验标识（与原版 SO 隔离，避免误加载旧权重）。"""
+    return f"SO_Large_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
 
 
 def split_files_for_sat(split_dir, sat="GF3", split="train"):

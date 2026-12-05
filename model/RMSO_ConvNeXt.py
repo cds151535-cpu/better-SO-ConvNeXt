@@ -20,9 +20,11 @@
 #   Block 内 dwconv kernel=7 / groups=32、pwconv 扩张倍数 4（ConvNeXt 标准设置）
 # =============================================================================
 
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from timm.models.layers import DropPath
 
 
@@ -114,7 +116,9 @@ class Block(nn.Module):
         self.linear = linear
 
         # 7×7 深度可分离（分组）卷积，负责空间建模
-        self.dwconv = nn.Conv2d(in_channels, out_channels, kernel_size=7, groups=32, padding=3)
+        # 动态计算分组数：通道相同时为标准 depthwise，通道变化时取最大公约数
+        dw_groups = math.gcd(in_channels, out_channels)
+        self.dwconv = nn.Conv2d(in_channels, out_channels, kernel_size=7, groups=dw_groups, padding=3)
         self.act = nn.GELU()
         self.norm = LayerNorm(out_channels, eps=1e-6, data_format='channels_first')
 
@@ -188,67 +192,75 @@ class SOConvNeXt(nn.Module):
     """
 
     def __init__(self,
-                 depths=[1, 1, 1, 1],
-                 dims=[32, 32, 64, 32],
+                 depths=(2, 3, 2),
+                 dims=(64, 64, 128, 64),
                  num_features=8,
                  in_chans=1,
-                 drop_path_rate=0.):
+                 drop_path_rate=0.1,
+                 atrous_rates=(1, 2, 3),
+                 aspp_mid_channels=16,
+                 use_checkpoint=True):
         super().__init__()
-        self.depths = depths
+        self.depths = list(depths)
+        self.dims = list(dims)
+        self.use_checkpoint = use_checkpoint
 
         self.stages = nn.ModuleList()  # 预留容器（当前实现用下面的 stage1~3）
         # DropPath 概率在各 Block 间线性递增（浅层小、深层大）
-        dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
+        total_blocks = sum(self.depths[:3])
+        dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, total_blocks)]
         cur = 0
-        # 注意：dims 只用到 dims[0] 和 dims[1]；stage2 输出通道是 dims[2]（64），
-        #       stage3 输入 = dims[2] + dims[0]（64+32=96，来自与 x0 的拼接）。
-        # 修改 dims 时必须同步检查各 stage 的输入/输出通道是否匹配。
 
-        self.stage1 = nn.Sequential(
-            *[Block(in_channels=dims[0], out_channels=dims[0 + 1], drop_path=dp_rates[cur + j]) for j in
-              range(depths[0])])
-        cur += depths[0]
+        def _make_stage(in_ch, out_ch, depth, start_idx):
+            blocks = []
+            for j in range(depth):
+                c_in = in_ch if j == 0 else out_ch
+                blocks.append(Block(in_channels=c_in, out_channels=out_ch, drop_path=dp_rates[start_idx + j]))
+            return nn.Sequential(*blocks)
 
-        self.stage2 = nn.Sequential(
-            *[Block(in_channels=dims[1], out_channels=dims[1 + 1], drop_path=dp_rates[cur + j]) for j in
-              range(depths[1])])
-        cur += depths[1]
+        self.stage1 = _make_stage(dims[0], dims[1], self.depths[0], cur)
+        cur += self.depths[0]
 
-        self.stage3 = nn.Sequential(
-            *[Block(in_channels=dims[2] + dims[0], out_channels=dims[2 + 1], drop_path=dp_rates[cur + j]) for j in
-              range(depths[2])])
-        cur += depths[2]
+        self.stage2 = _make_stage(dims[1], dims[2], self.depths[1], cur)
+        cur += self.depths[1]
+
+        # stage3 输入 = dims[2] + dims[0]（来自与 x0 的密集拼接）
+        self.stage3 = _make_stage(dims[2] + dims[0], dims[3], self.depths[2], cur)
+        cur += self.depths[2]
 
         # 输入投影：7×7 卷积 + BN（stride=1，保持 256/128 分辨率）
         self.conv1 = nn.Sequential(
             nn.Conv2d(in_chans, dims[0], kernel_size=7, padding=3, stride=1, bias=False),
-            nn.BatchNorm2d(32),
-        )
-
-        # 注意：self.conv2 定义了但 forward 从未调用（死代码）。
-        # 实际输出走 self.aspp 分支。保留是为了与原实现/权重结构一致；
-        # 删除它不会改变推理结果，但会影响 state_dict 的键（加载旧权重时会报缺失键）。
-        self.conv2 = nn.Sequential(
-            nn.Dropout(0.1),
-            nn.Conv2d(in_channels=dims[-1] + dims[1], out_channels=num_features, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(num_features),
+            nn.BatchNorm2d(dims[0]),
         )
 
         # ASPP：多尺度空洞卷积（1×1 + 空洞率 1/2/3 三个分支），输出 num_features 通道
-        # atrous_rates 可调：增大可扩大感受野，但更耗显存
-        self.aspp = ASPP(64, atrous_rates=[1, 2, 3], out_channels=num_features)
+        aspp_in_channels = dims[3] + dims[1]
+        self.aspp = ASPP(
+            aspp_in_channels,
+            atrous_rates=atrous_rates,
+            out_channels=num_features,
+            mid_channels=aspp_mid_channels,
+        )
+
+    def _run_stage(self, stage, x):
+        if self.use_checkpoint and self.training and x.requires_grad:
+            for blk in stage:
+                x = checkpoint(blk, x, use_reentrant=False)
+            return x
+        return stage(x)
 
     def forward(self, x):
-        # x0: 输入投影后的特征 (B, 32, H, W)
+        # x0: 输入投影后的特征 (B, dims[0], H, W)
         x0 = self.conv1(x)
 
         # stage1 -> x1
-        x1 = self.stage1(x0)
+        x1 = self._run_stage(self.stage1, x0)
         # 密集连接 1：stage2 输出与 x0 拼接（通道数 = dims[2] + dims[0]）
-        x2 = torch.cat([self.stage2(x1), x0], 1)
+        x2 = torch.cat([self._run_stage(self.stage2, x1), x0], 1)
 
-        # 密集连接 2：stage3 输出与 x1 拼接
-        x3 = torch.cat([self.stage3(x2), x1], 1)
+        # 密集连接 2：stage3 输出与 x1 拼接（通道数 = dims[3] + dims[1]）
+        x3 = torch.cat([self._run_stage(self.stage3, x2), x1], 1)
 
         # 多尺度融合，输出 num_features 通道的特征图
         output = self.aspp(x3)
@@ -296,11 +308,34 @@ class RMSO_ConvNeXt(nn.Module):
           「加噪后的 SAR(RM)」，不是掩膜。名字沿用自原实现。
     """
 
-    def __init__(self, num_features=8):
+    def __init__(self,
+                 num_features=8,
+                 depths=(2, 3, 2),
+                 dims=(64, 64, 128, 64),
+                 drop_path_rate=0.1,
+                 atrous_rates=(1, 2, 3),
+                 aspp_mid_channels=16,
+                 use_checkpoint=True):
         super(RMSO_ConvNeXt, self).__init__()
         # 两个结构相同、参数独立的分支（非权重共享）
-        self.ResNet_Opt = SOConvNeXt(num_features=num_features)
-        self.ResNet_Sar = SOConvNeXt(num_features=num_features)
+        self.ResNet_Opt = SOConvNeXt(
+            depths=depths,
+            dims=dims,
+            num_features=num_features,
+            drop_path_rate=drop_path_rate,
+            atrous_rates=atrous_rates,
+            aspp_mid_channels=aspp_mid_channels,
+            use_checkpoint=use_checkpoint,
+        )
+        self.ResNet_Sar = SOConvNeXt(
+            depths=depths,
+            dims=dims,
+            num_features=num_features,
+            drop_path_rate=drop_path_rate,
+            atrous_rates=atrous_rates,
+            aspp_mid_channels=aspp_mid_channels,
+            use_checkpoint=use_checkpoint,
+        )
 
     def input_norm(self, x):
         """逐样本输入标准化：(x - mean) / std。
@@ -390,26 +425,27 @@ class ASPP(nn.Module):
       out_channels : 输出通道数，默认 8（与 num_features 对应）
     注意：修改 atrous_rates 的数量会改变投影层输入通道，需重新初始化训练。
     """
-    def __init__(self, in_channels, atrous_rates, out_channels=8):
+    def __init__(self, in_channels, atrous_rates, out_channels=8, mid_channels=None):
         super(ASPP, self).__init__()
+        branch_ch = out_channels if mid_channels is None else mid_channels
         modules = []
 
         # 分支 1：1×1 卷积（不改变感受野，提供点式特征）
         modules.append(nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, 1, bias=False),
-            nn.BatchNorm2d(out_channels),
+            nn.Conv2d(in_channels, branch_ch, 1, bias=False),
+            nn.BatchNorm2d(branch_ch),
             nn.GELU()))
 
         # 分支 2..N：不同空洞率的深度可分离卷积
         rates = tuple(atrous_rates)
         for rate in rates:
-            modules.append(ASPPConv(in_channels, out_channels, rate))
+            modules.append(ASPPConv(in_channels, branch_ch, rate))
 
         self.convs = nn.ModuleList(modules)
 
         # 融合投影：concat 后 1×1 卷积降回 out_channels
         self.project = nn.Sequential(
-            nn.Conv2d(len(self.convs) * out_channels, out_channels, 1, bias=False),
+            nn.Conv2d(len(self.convs) * branch_ch, out_channels, 1, bias=False),
             nn.BatchNorm2d(out_channels),
         )
 
