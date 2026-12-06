@@ -94,13 +94,13 @@ ACC_THRESHOLDS = (1, 3, 6, 10)
 
 # 实验标识：写入每个 checkpoint，续训时用于区分 SO 与旧的 RMSO/噪声实验。
 # 旧 RMSO 断点没有 mode 字段，因此会被 load_checkpoint_for_so() 拒绝。
-SO_MODE = "SO_WT"
-SO_EXPERIMENT = "SO_WT_3MOS_GF3_256_128_clean_osmnet_loss_v1"
+SO_MODE = "SO_WT_FCMAE"
+SO_EXPERIMENT = "SO_WT_FCMAE_3MOS_GF3_256_128_clean_osmnet_loss_v1"
 
 
 def so_experiment_name(sat="GF3"):
-    """按卫星返回实验标识（与原版 SO 隔离，避免误加载旧权重）。"""
-    return f"SO_WT_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
+    """按卫星返回实验标识（与原版/SO-Large/SO-WT 隔离，避免误加载旧权重）。"""
+    return f"SO_WT_FCMAE_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
 
 
 def split_files_for_sat(split_dir, sat="GF3", split="train"):
@@ -273,6 +273,22 @@ class GF3MatchDataset(Dataset):
 
 
 # ============================ 模型初始化 ============================
+def load_fcmae_pretrain(model, ckpt_path, device):
+    """加载 FCMAE 自监督预训练导出的 RMSO_ConvNeXt 骨干权重（供下游匹配微调）。"""
+    ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+    state = ck.get("model_state_dict", ck.get("backbone_state_dict", ck))
+    # 兼容直接保存完整 DualFCMAE 的情况：自动剥离 backbone. 前缀
+    if any(k.startswith("backbone.") for k in state.keys()):
+        state = {k[len("backbone."):]: v for k, v in state.items() if k.startswith("backbone.")}
+    # 过滤掉解码器或维度不匹配的键，仅加载匹配的骨干参数
+    model_sd = model.state_dict()
+    filtered = {k: v for k, v in state.items() if k in model_sd and model_sd[k].shape == v.shape}
+    missing, unexpected = model.load_state_dict(filtered, strict=False)
+    print(f"FCMAE Pretrain loaded: {ckpt_path} (matched={len(filtered)}/{len(model_sd)}, "
+          f"missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
+    return ck
+
+
 def init_weights(m):
     """Kaiming 正态初始化卷积层与全连接层（其余层保持各自默认初始化）。"""
     if isinstance(m, (nn.Conv2d, nn.Linear)):
@@ -693,6 +709,8 @@ def parse_args():
     parser.add_argument("--resume", type=str, default=None,
                         help="从本版本 GF3 SO checkpoint 续训（校验实验与损失配置；"
                              "首次训练请留空）")
+    parser.add_argument("--pretrain", type=str, default=None,
+                        help="加载 FCMAE 自监督预训练骨干权重进行微调（与 --resume 互斥）")
     # ---- 输出 ----
     parser.add_argument("--acc-plot", type=str, default="accuracy_vs_epoch.png",
                         help="训练集正确率随 epoch 变化图的保存路径")
@@ -718,6 +736,8 @@ def parse_args():
         parser.error("epochs 必须在 1–120 之间，表示训练结束的绝对轮次")
     if args.batch_size <= 0 or args.save_every <= 0 or args.gamma <= 0:
         parser.error("batch-size、save-every、gamma 必须大于 0")
+    if args.resume and args.pretrain:
+        parser.error("--resume 与 --pretrain 不能同时指定")
     return args
 
 

@@ -121,6 +121,10 @@ def main():
     # ---- 模型与优化器 ----
     model = original.RMSO_ConvNeXt(num_features=original.NUM_FEATURES)
     model.apply(original.init_weights)     # Kaiming 正态初始化
+    if args.pretrain:
+        if not Path(args.pretrain).is_file():
+            raise FileNotFoundError(args.pretrain)
+        original.load_fcmae_pretrain(model, args.pretrain, device)
     model.to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,

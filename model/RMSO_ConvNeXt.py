@@ -365,7 +365,8 @@ class SOConvNeXt(nn.Module):
             return x
         return stage(x)
 
-    def forward(self, x):
+    def forward_features(self, x):
+        """提取 ASPP 之前的多级融合特征 x3 (B, dims[3]+dims[1], H, W)，供 FCMAE 解码重构使用。"""
         # x0: 输入投影后的特征 (B, dims[0], H, W)
         x0 = self.conv1(x)
 
@@ -376,10 +377,12 @@ class SOConvNeXt(nn.Module):
 
         # 密集连接 2：stage3 输出与 x1 拼接（通道数 = dims[3] + dims[1]）
         x3 = torch.cat([self._run_stage(self.stage3, x2), x1], 1)
+        return x3
 
+    def forward(self, x):
+        x3 = self.forward_features(x)
         # 多尺度融合，输出 num_features 通道的特征图
         output = self.aspp(x3)
-
         return output
 
 
