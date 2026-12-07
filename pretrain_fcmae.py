@@ -145,7 +145,9 @@ def parse_args():
     p.add_argument("--device", type=str, default="cuda:0")
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--warmup-epochs", type=int, default=5)
-    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--bf16", action="store_true",
+                   help="可选开启 BF16 混合精度（默认纯 FP32）")
     p.add_argument("--crop-size", type=int, default=128)
     p.add_argument("--patch-size", type=int, default=16)
     p.add_argument("--mask-ratio", type=float, default=0.6)
@@ -245,7 +247,7 @@ def main():
             ensure_ascii=False,
         )
 
-    use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    use_amp = args.bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported()
     total_steps = len(loader) if args.max_steps is None else min(len(loader), args.max_steps)
     print(
         f"device={base_train.describe_device(device)}; steps/epoch={total_steps}; "

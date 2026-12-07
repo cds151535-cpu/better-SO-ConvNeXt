@@ -307,10 +307,9 @@ def model_forward(model, opt, sar):
         sar_feat    : 原始 SAR 特征 (B, 8, 128, 128)
         ssd_sar_opt : SAR↔Optical 的 SSD (B, 129, 129)，按 [y, x] 索引
     """
-    use_amp = opt.is_cuda and torch.cuda.is_bf16_supported()
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-        opt_feat, sar_feat = model(opt, sar)      # 主干 BF16 加速，L2Norm 内部已回 FP32
-    ssd_sar_opt = fft_match_batch(opt_feat.float(), sar_feat.float())
+    # 默认纯 FP32（与原论文口径严格一致）
+    opt_feat, sar_feat = model(opt, sar)
+    ssd_sar_opt = fft_match_batch(opt_feat, sar_feat)
     return opt_feat, sar_feat, ssd_sar_opt
 
 
@@ -689,7 +688,7 @@ def parse_args():
                              "多卡机器用它避开别人占用的卡")
     # ---- 训练规模/优化器 ----
     parser.add_argument("--epochs", type=int, default=120, help="训练结束的绝对轮次（默认 120，当前计划最多 120）")
-    parser.add_argument("--batch-size", type=int, default=8, help="批大小（默认 8）")
+    parser.add_argument("--batch-size", type=int, default=4, help="批大小（默认 4，纯 FP32 无检查点口径）")
     parser.add_argument("--lr", type=float, default=0.001, help="优化器初始化学习率；实际学习率由固定 LR_SCHEDULE 覆盖")
     parser.add_argument("--weight-decay", type=float, default=5e-2, help="AdamW 权重衰减")
     # ---- 损失 ----
