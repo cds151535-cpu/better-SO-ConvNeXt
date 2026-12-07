@@ -94,13 +94,14 @@ ACC_THRESHOLDS = (1, 3, 6, 10)
 
 # 实验标识：写入每个 checkpoint，续训时用于区分 SO 与旧的 RMSO/噪声实验。
 # 旧 RMSO 断点没有 mode 字段，因此会被 load_checkpoint_for_so() 拒绝。
-SO_MODE = "SO_WT_FCMAE"
-SO_EXPERIMENT = "SO_WT_FCMAE_3MOS_GF3_256_128_clean_osmnet_loss_v1"
+SO_MODE = "SO_2x_WT_FCMAE"
+SO_EXPERIMENT = "SO_2x_WT_FCMAE_3MOS_GF3_256_128_clean_osmnet_loss_v1"
 
 
-def so_experiment_name(sat="GF3"):
-    """按卫星返回实验标识（与原版/SO-Large/SO-WT 隔离，避免误加载旧权重）。"""
-    return f"SO_WT_FCMAE_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
+def so_experiment_name(sat="GF3", use_wt=True):
+    """按卫星与是否启用 WTConv 返回实验标识（防止混用不同结构断点）。"""
+    tag = "SO_2x_WT_FCMAE" if use_wt else "SO_2x_FCMAE"
+    return f"{tag}_3MOS_{sat}_256_128_clean_osmnet_loss_v1"
 
 
 def split_files_for_sat(split_dir, sat="GF3", split="train"):
@@ -711,6 +712,10 @@ def parse_args():
                              "首次训练请留空）")
     parser.add_argument("--pretrain", type=str, default=None,
                         help="加载 FCMAE 自监督预训练骨干权重进行微调（与 --resume 互斥）")
+    parser.add_argument("--no-wt", action="store_true",
+                        help="关闭 WTConv 小波卷积（退回纯 2.18x 加深版做消融）")
+    parser.add_argument("--checkpoint", action="store_true",
+                        help="开启梯度检查点（8G 显存按需启用；32G/48G 服务器默认关闭）")
     # ---- 输出 ----
     parser.add_argument("--acc-plot", type=str, default="accuracy_vs_epoch.png",
                         help="训练集正确率随 epoch 变化图的保存路径")

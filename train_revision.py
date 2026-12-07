@@ -96,7 +96,8 @@ def main():
     split_dir = os.path.join(args.data_root, "data_split")
     train_files = original.split_files_for_sat(split_dir, args.sat, "train")
     val_files = original.split_files_for_sat(split_dir, args.sat, "val")
-    experiment_name = original.so_experiment_name(args.sat)
+    use_wt = not args.no_wt
+    experiment_name = original.so_experiment_name(args.sat, use_wt=use_wt)
     print(f"sat={args.sat}  data_root={args.data_root}", flush=True)
     print(f"train_splits={train_files}", flush=True)
     print(f"val_splits={val_files}", flush=True)
@@ -119,7 +120,12 @@ def main():
                             generator=val_generator)
 
     # ---- 模型与优化器 ----
-    model = original.RMSO_ConvNeXt(num_features=original.NUM_FEATURES)
+    wt_levels = (0, 0, 0) if args.no_wt else (2, 3, 3)
+    model = original.RMSO_ConvNeXt(
+        num_features=original.NUM_FEATURES,
+        use_checkpoint=args.checkpoint,
+        wt_levels=wt_levels,
+    )
     model.apply(original.init_weights)     # Kaiming 正态初始化
     if args.pretrain:
         if not Path(args.pretrain).is_file():

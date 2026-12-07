@@ -301,13 +301,13 @@ class SOConvNeXt(nn.Module):
 
     def __init__(self,
                  depths=(2, 3, 2),
-                 dims=(64, 64, 128, 64),
+                 dims=(32, 32, 64, 32),
                  num_features=8,
                  in_chans=1,
                  drop_path_rate=0.1,
                  atrous_rates=(1, 2, 3),
-                 aspp_mid_channels=16,
-                 use_checkpoint=True,
+                 aspp_mid_channels=8,
+                 use_checkpoint=False,
                  wt_levels=(2, 3, 3),
                  wt_kernel_size=5):
         super().__init__()
@@ -430,11 +430,13 @@ class RMSO_ConvNeXt(nn.Module):
     def __init__(self,
                  num_features=8,
                  depths=(2, 3, 2),
-                 dims=(64, 64, 128, 64),
+                 dims=(32, 32, 64, 32),
                  drop_path_rate=0.1,
                  atrous_rates=(1, 2, 3),
-                 aspp_mid_channels=16,
-                 use_checkpoint=True):
+                 aspp_mid_channels=8,
+                 use_checkpoint=False,
+                 wt_levels=(2, 3, 3),
+                 wt_kernel_size=5):
         super(RMSO_ConvNeXt, self).__init__()
         # 两个结构相同、参数独立的分支（非权重共享）
         self.ResNet_Opt = SOConvNeXt(
@@ -445,6 +447,8 @@ class RMSO_ConvNeXt(nn.Module):
             atrous_rates=atrous_rates,
             aspp_mid_channels=aspp_mid_channels,
             use_checkpoint=use_checkpoint,
+            wt_levels=wt_levels,
+            wt_kernel_size=wt_kernel_size,
         )
         self.ResNet_Sar = SOConvNeXt(
             depths=depths,
@@ -454,6 +458,8 @@ class RMSO_ConvNeXt(nn.Module):
             atrous_rates=atrous_rates,
             aspp_mid_channels=aspp_mid_channels,
             use_checkpoint=use_checkpoint,
+            wt_levels=wt_levels,
+            wt_kernel_size=wt_kernel_size,
         )
 
     def input_norm(self, x):

@@ -150,9 +150,13 @@ def parse_args():
     p.add_argument("--patch-size", type=int, default=16)
     p.add_argument("--mask-ratio", type=float, default=0.6)
     p.add_argument("--decoder-depth", type=int, default=1)
-    p.add_argument("--decoder-embed-dim", type=int, default=128)
+    p.add_argument("--decoder-embed-dim", type=int, default=64)
     p.add_argument("--no-norm-pix-loss", action="store_true",
                    help="关闭 patch 内像素归一化（默认开启，与 ConvNeXt V2 一致）")
+    p.add_argument("--no-wt", action="store_true",
+                   help="关闭 WTConv 小波卷积（用于纯 2.18x 加深版消融）")
+    p.add_argument("--checkpoint", action="store_true",
+                   help="开启梯度检查点（8G 显存按需启用；32G/48G 服务器默认关闭）")
     p.add_argument("--lr", type=float, default=1.5e-4)
     p.add_argument("--min-lr", type=float, default=1e-6)
     p.add_argument("--weight-decay", type=float, default=0.05)
@@ -191,7 +195,12 @@ def main():
         worker_init_fn=base_train.worker_init_fn,
     )
 
-    backbone = RMSO_ConvNeXt(num_features=base_train.NUM_FEATURES)
+    wt_levels = (0, 0, 0) if args.no_wt else (2, 3, 3)
+    backbone = RMSO_ConvNeXt(
+        num_features=base_train.NUM_FEATURES,
+        use_checkpoint=args.checkpoint,
+        wt_levels=wt_levels,
+    )
     backbone.apply(base_train.init_weights)
     fcmae = DualFCMAE(
         backbone=backbone,
