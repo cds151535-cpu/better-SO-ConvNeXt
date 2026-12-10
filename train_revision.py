@@ -120,7 +120,7 @@ def main():
                             generator=val_generator)
 
     # ---- 模型与优化器 ----
-    wt_levels = (0, 0, 0) if args.no_wt else (2, 3, 3)
+    wt_levels = (0, 0, 0) if args.no_wt else tuple(int(v) for v in args.wt_levels.split(","))
     model = original.RMSO_ConvNeXt(
         num_features=original.NUM_FEATURES,
         use_checkpoint=args.checkpoint,

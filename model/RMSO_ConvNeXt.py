@@ -308,7 +308,7 @@ class SOConvNeXt(nn.Module):
                  atrous_rates=(1, 2, 3),
                  aspp_mid_channels=8,
                  use_checkpoint=False,
-                 wt_levels=(2, 3, 3),
+                 wt_levels=(0, 3, 3),
                  wt_kernel_size=5):
         super().__init__()
         self.depths = list(depths)
@@ -435,7 +435,7 @@ class RMSO_ConvNeXt(nn.Module):
                  atrous_rates=(1, 2, 3),
                  aspp_mid_channels=8,
                  use_checkpoint=False,
-                 wt_levels=(2, 3, 3),
+                 wt_levels=(0, 3, 3),
                  wt_kernel_size=5):
         super(RMSO_ConvNeXt, self).__init__()
         # 两个结构相同、参数独立的分支（非权重共享）

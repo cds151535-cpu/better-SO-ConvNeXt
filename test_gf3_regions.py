@@ -278,6 +278,7 @@ def parse_args(argv=None):
     parser.add_argument('--warmup-batches', type=int, default=1, help='CUDA 预热次数；单独计时')
     parser.add_argument('--skip-visualization', action='store_true', help='跳过高误差绘图，单独分析评测性能')
     parser.add_argument('--no-wt', action='store_true', help='测试关闭 WTConv 的 2.18x 纯加深版权重')
+    parser.add_argument('--wt-levels', type=str, default='0,3,3', help='各 stage 的 WTConv 级数（默认 0,3,3；测旧权重可传 2,3,3）')
     args = parser.parse_args(argv)
     if not math.isfinite(args.resource_interval) or args.resource_interval <= 0:
         parser.error('resource-interval 必须为有限正数')
@@ -348,7 +349,7 @@ def main(argv=None):
 def _run_test(args, script_start, run_info):
     setup = {}
     with measure(setup, 'model_init_s'):
-        wt_levels = (0, 0, 0) if getattr(args, 'no_wt', False) else (2, 3, 3)
+        wt_levels = (0, 0, 0) if getattr(args, 'no_wt', False) else tuple(int(v) for v in args.wt_levels.split(','))
         model = RMSO_ConvNeXt(num_features=8, wt_levels=wt_levels)
     with measure(setup, 'checkpoint_read_s', DEVICE):
         ckpt = torch.load(CKPT, map_location=DEVICE, weights_only=False)

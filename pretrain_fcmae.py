@@ -157,6 +157,8 @@ def parse_args():
                    help="关闭 patch 内像素归一化（默认开启，与 ConvNeXt V2 一致）")
     p.add_argument("--no-wt", action="store_true",
                    help="关闭 WTConv 小波卷积（用于纯 2.18x 加深版消融）")
+    p.add_argument("--wt-levels", type=str, default="0,3,3",
+                   help="各 stage 的 WTConv 分解级数（默认 0,3,3：浅层保精细边缘，深层用小波大感受野）")
     p.add_argument("--checkpoint", action="store_true",
                    help="开启梯度检查点（8G 显存按需启用；32G/48G 服务器默认关闭）")
     p.add_argument("--lr", type=float, default=1.5e-4)
@@ -197,7 +199,7 @@ def main():
         worker_init_fn=base_train.worker_init_fn,
     )
 
-    wt_levels = (0, 0, 0) if args.no_wt else (2, 3, 3)
+    wt_levels = (0, 0, 0) if args.no_wt else tuple(int(v) for v in args.wt_levels.split(","))
     backbone = RMSO_ConvNeXt(
         num_features=base_train.NUM_FEATURES,
         use_checkpoint=args.checkpoint,
