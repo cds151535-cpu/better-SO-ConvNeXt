@@ -1,0 +1,31 @@
+此版本SO——1.训练阶段记录的资源占用更准确2.测试阶段记录时间更具体3.测试阶段记录资源占用（与训练相同）4.训练batchsize默认8（命令行若有 --batch-size 16 也需改为8）。
+当前使用 OSMNet 损失与120轮分段学习率，详细配置和运行命令见 REVISION_NOTES.md。
+测试计时：
+
+准备阶段：`setup_stages_s`
+| 字段 | 内容 | 主要设备／操作 |
+|---|---|---|
+| `model_init_s` | 创建模型 | CPU |
+| `checkpoint_read_s` | 读取、反序列化 checkpoint，并按指定设备加载 | 磁盘 I/O＋CPU＋设备传输 |
+| `load_state_dict_s` | 将权重复制到模型 | CPU；当前加载顺序可能包含 GPU→CPU 传输 |
+| `model_to_device_s` | 将模型移到 GPU | CPU→GPU 传输 |
+| `parse_truth_s` | 解析测试清单和真值坐标 | 磁盘 I/O＋CPU |
+| `cuda_warmup_s` | CUDA 预热前向和 FFT | 主要为 GPU，包含 CPU 调度 |
+
+正式评测：`evaluation_stages_s`
+| 字段 | 内容 | 主要设备／操作 |
+|---|---|---|
+| `image_read_decode_s` | 读取、解码光学与 SAR 图像 | 磁盘 I/O＋CPU |
+| `preprocess_s` | 灰度转换、裁剪、ToTensor | CPU |
+| `stack_s` | 将样本堆叠成 batch | CPU |
+| `host_to_device_s` | 输入数据传到 GPU | CPU→GPU 传输 |
+| `forward_s` | 模型提取特征 | 主要为 GPU |
+| `fft_match_s` | FFT 匹配计算 | 主要为 GPU |
+| `argmin_to_cpu_s` | 查找最佳匹配索引并取回 CPU | GPU＋GPU→CPU 传输／等待 |
+| `metrics_records_s` | 计算距离、准确率、生成结果记录 | CPU |
+| `overhead_s` | 评测循环、计时等剩余开销 | 主要为 CPU 侧开销 |
+
+visualization_s：可视化总时间。
+output_write_s：上述结果文件写入保存总时间。
+other_s：参数解析、目录检查、打印及其他未单列开销。
+script_total_s：以上五项之和。

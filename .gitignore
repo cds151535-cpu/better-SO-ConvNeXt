@@ -17,3 +17,5 @@ weights/
 .vscode/
 .claude/
 *.log
+*.so
+*.zip

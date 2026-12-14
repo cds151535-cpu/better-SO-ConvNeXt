@@ -1,0 +1,1 @@
+from .match_template_function import fft_match_batch
